@@ -298,9 +298,23 @@ final class SMB2FileHandle {
     }
 
     /// This value allows softer streaming
+    ///
+    /// Capped well below the server's advertised maximum (commonly 8 MiB on
+    /// SMB3). That maximum is only a ceiling for a single request, but it's
+    /// the size of the buffer allocated per read, so it sets both the peak
+    /// footprint of a streaming read and the amount a timed-out request can
+    /// strand inside libsmb2. 1 MiB keeps throughput (reads are pipelined
+    /// anyway) while making both far smaller.
+    ///
+    /// `maxReadSize` returns -1 when the query fails; guard so callers never
+    /// try to allocate a negative-sized buffer.
     var optimizedReadSize: Int {
-        maxReadSize
+        let advertised = maxReadSize
+        guard advertised > 0 else { return Self.readSizeCap }
+        return min(advertised, Self.readSizeCap)
     }
+
+    private static let readSizeCap = 1 << 20   // 1 MiB
 
     @discardableResult
     func lseek(offset: Int64, whence: SeekWhence) throws -> Int64 {

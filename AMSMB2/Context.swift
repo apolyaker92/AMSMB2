@@ -353,9 +353,20 @@ extension SMB2Context {
         var status: UInt32 {
             UInt32(bitPattern: result)
         }
+
+        /// Set when the waiter gave up (timeout) before libsmb2 replied.
+        ///
+        /// The reply can still arrive afterwards. Previously the callback
+        /// would then write through a pointer to a stack slot that no longer
+        /// existed; now it sees this flag, releases the box and returns
+        /// without touching anything the abandoned caller owned.
+        ///
+        /// Accessed from the callback (libsmb2's thread) as well as the
+        /// waiter, so it's guarded by the same lock as the rest of the box.
+        var isAbandoned: Bool = false
     }
 
-    private func wait_for_reply(_ cb: inout CBData) throws {
+    private func wait_for_reply(_ cb: CBData) throws {
         let startDate = Date()
         while !cb.isFinished {
             var pfd = pollfd()
@@ -378,15 +389,26 @@ extension SMB2Context {
     }
 
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
-        do {
-            guard try smb2.unwrap().pointee.fd >= 0 else { return }
-            let cbdata = try cbdata.unwrap().bindMemory(to: CBData.self, capacity: 1).pointee
-            if status != SMB2_STATUS_SUCCESS {
-                cbdata.result = status
-            }
-            cbdata.dataHandler?(command_data)
-            cbdata.isFinished = true
-        } catch {}
+        // `cbdata` is a retained CBData box (see async_await). It used to be a
+        // pointer to a local variable, which libsmb2 could outlive - the
+        // reply landing after a timeout then wrote into a dead stack frame.
+        guard let cbdata else { return }
+        let unmanaged = Unmanaged<CBData>.fromOpaque(cbdata)
+        let cb = unmanaged.takeUnretainedValue()
+
+        // Nobody is waiting any more: consume libsmb2's reference and stop.
+        // Releasing here is what keeps the abandoned box from leaking.
+        if cb.isAbandoned {
+            unmanaged.release()
+            return
+        }
+
+        guard let smb2, smb2.pointee.fd >= 0 else { return }
+        if status != SMB2_STATUS_SUCCESS {
+            cb.result = status
+        }
+        cb.dataHandler?(command_data)
+        cb.isFinished = true
     }
 
     typealias ContextHandler<R> = (_ context: SMB2Context, _ dataPtr: UnsafeMutableRawPointer?)
@@ -408,7 +430,7 @@ extension SMB2Context {
         throws -> (result: Int32, data: DataType)
     {
         try withThreadSafeContext { context -> (Int32, DataType) in
-            var cb = CBData()
+            let cb = CBData()
             var resultData: DataType?
             var dataHandlerError: (any Error)?
             cb.dataHandler = { ptr in
@@ -418,13 +440,51 @@ extension SMB2Context {
                     dataHandlerError = error
                 }
             }
-            let result = try withUnsafeMutablePointer(to: &cb) { cb in
-                try handler(context, cb)
-            }
-            try POSIXError.throwIfError(result, description: error)
-            try wait_for_reply(&cb)
-            let cbResult = cb.result
 
+            // Hand libsmb2 a retained box rather than a pointer to a local.
+            // libsmb2 keeps this pointer until it calls back, which may be
+            // long after this frame returns - on a timeout, never.
+            let cbPtr = Unmanaged.passRetained(cb).toOpaque()
+            var libsmb2OwnsBox = true
+            defer {
+                // Reclaim the reference on every path where libsmb2 is known
+                // not to be holding it any more. After a timeout the callback
+                // owns it instead, and releases via the isAbandoned branch.
+                if !libsmb2OwnsBox {
+                    Unmanaged<CBData>.fromOpaque(cbPtr).release()
+                }
+            }
+
+            let result: Int32
+            do {
+                result = try handler(context, cbPtr)
+            } catch {
+                // The request was never queued, so no callback is coming.
+                libsmb2OwnsBox = false
+                throw error
+            }
+            if result < 0 {
+                libsmb2OwnsBox = false
+                try POSIXError.throwIfError(result, description: error)
+            }
+
+            do {
+                try wait_for_reply(cb)
+            } catch {
+                // Timed out. The request is still in flight inside libsmb2,
+                // so the box must stay alive for a reply that may still land.
+                //
+                // NOTE: the caller's read/write buffer was handed to libsmb2
+                // as a raw pointer and is about to be freed as this unwinds,
+                // so the context MUST be destroyed after this error rather
+                // than reused - otherwise a late reply writes into freed
+                // memory. SMB2Manager tears the context down on error.
+                cb.isAbandoned = true
+                throw error
+            }
+
+            libsmb2OwnsBox = false
+            let cbResult = cb.result
             try POSIXError.throwIfError(cbResult, description: error)
             if let error = dataHandlerError { throw error }
             return try (cbResult, resultData.unwrap())
@@ -446,7 +506,7 @@ extension SMB2Context {
         throws -> (status: UInt32, data: DataType)
     {
         try withThreadSafeContext { context -> (UInt32, DataType) in
-            var cb = CBData()
+            let cb = CBData()
             var resultData: DataType?
             var dataHandlerError: (any Error)?
             cb.dataHandler = { ptr in
@@ -456,13 +516,35 @@ extension SMB2Context {
                     dataHandlerError = error
                 }
             }
-            let pdu = try withUnsafeMutablePointer(to: &cb) { cb in
-                try handler(context, cb).unwrap()
+
+            // Same ownership rules as async_await above.
+            let cbPtr = Unmanaged.passRetained(cb).toOpaque()
+            var libsmb2OwnsBox = true
+            defer {
+                if !libsmb2OwnsBox {
+                    Unmanaged<CBData>.fromOpaque(cbPtr).release()
+                }
+            }
+
+            let pdu: UnsafeMutablePointer<smb2_pdu>
+            do {
+                pdu = try handler(context, cbPtr).unwrap()
+            } catch {
+                // Never queued - nothing will call back.
+                libsmb2OwnsBox = false
+                throw error
             }
             smb2_queue_pdu(context, pdu)
-            try wait_for_reply(&cb)
-            let status = cb.status
 
+            do {
+                try wait_for_reply(cb)
+            } catch {
+                cb.isAbandoned = true
+                throw error
+            }
+
+            libsmb2OwnsBox = false
+            let status = cb.status
             try POSIXError.throwIfErrorStatus(status)
             if let error = dataHandlerError { throw error }
             return try (status, resultData.unwrap())
